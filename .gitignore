@@ -1,0 +1,10 @@
+bin/
+obj/
+.vs/
+.qwen/
+.qwenstudio/
+WORKSPACE_SKELETON.md
+publish/
+*.user
+*.suo
+*.log
