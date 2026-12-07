@@ -207,6 +207,34 @@ internal static class Program
             return Results.Json(new { ok = true });
         });
 
+        // ---- QR code (SVG, offline) ----
+        app.MapGet("/api/qr", (string? text) =>
+        {
+            if (string.IsNullOrWhiteSpace(text))
+                return Results.Json(new { error = "text parameter required" }, statusCode: 400);
+            try
+            {
+                var svg = QrCodeSvg.GenerateSvg(text, ecLevel: 'M', margin: 4, moduleSize: 8,
+                    darkColor: "#0b0e14", lightColor: "#ffffff");
+                return Results.Content(svg, "image/svg+xml", Encoding.UTF8);
+            }
+            catch (Exception ex)
+            {
+                return Results.Json(new { error = ex.Message }, statusCode: 500);
+            }
+        });
+
+        // ---- LAN IP list (sorted: real home LAN first, virtual adapters last) ----
+        app.MapGet("/api/lanips", () =>
+        {
+            var ips = FileApiEndpoints.GetLocalIPv4Addresses()
+                .Select(ip => new { ip, score = IpScore(ip) })
+                .OrderByDescending(x => x.score)
+                .Select(x => x.ip)
+                .ToList();
+            return Results.Json(ips);
+        });
+
         _ = app.RunAsync();
 
         var form = new MainForm(settings.Port);
@@ -223,4 +251,22 @@ internal static class Program
 
     private static bool IsLoopback(HttpContext ctx) =>
         ctx.Connection.RemoteIpAddress is null || IPAddress.IsLoopback(ctx.Connection.RemoteIpAddress);
+
+    /// <summary>
+    /// Scores an IPv4 address for "best address to show a phone":
+    /// real home LAN ranges first (192.168.x.x, 10.x.x.x), then other private
+    /// ranges (172.16-31.x.x, e.g. WSL/Hyper-V virtual adapters), then anything else.
+    /// </summary>
+    private static int IpScore(string ip)
+    {
+        if (ip.StartsWith("192.168.")) return 100;
+        if (ip.StartsWith("10.")) return 90;
+        if (ip.StartsWith("172."))
+        {
+            var parts = ip.Split('.');
+            if (parts.Length >= 2 && int.TryParse(parts[1], out var second) && second >= 16 && second <= 31)
+                return 50; // private but likely a virtual adapter
+        }
+        return 10;
+    }
 }

@@ -1068,6 +1068,83 @@ async function saveSettings() {
 // Exposed for the WinForms tray "Settings" menu item.
 window.BartZillaOpenSettings = openSettings;
 
+/* ================= Phone QR modal ================= */
+
+const phoneState = { ips: [], selectedIp: "", pin: "" };
+
+async function openPhoneModal() {
+  openModal("phoneModal");
+
+  // Load LAN IPs (server sorts real home LAN ranges first) and the home PIN
+  // (loopback-only /api/settings — the Phone modal only exists in the desktop UI).
+  try {
+    const [ips, settings] = await Promise.all([apiJson("/api/lanips"), apiJson("/api/settings")]);
+    phoneState.ips = ips;
+    phoneState.pin = settings.pin || "";
+  } catch {
+    phoneState.ips = [];
+  }
+  if (!phoneState.ips.length) phoneState.ips = [location.hostname];
+
+  const sel = $("#phoneIpSelect");
+  sel.innerHTML = "";
+  for (const ip of phoneState.ips) {
+    const opt = document.createElement("option");
+    opt.value = ip;
+    opt.textContent = ip;
+    sel.appendChild(opt);
+  }
+  sel.value = phoneState.selectedIp && phoneState.ips.includes(phoneState.selectedIp)
+    ? phoneState.selectedIp : phoneState.ips[0];
+  $("#phoneIpRow").hidden = phoneState.ips.length < 2;
+
+  // Default target folder: the Left Pane's current folder.
+  const folderInput = $("#phoneFolderInput");
+  if (!folderInput.value) folderInput.value = state.panes.local.path || "";
+
+  refreshPhoneQr();
+}
+
+function buildPhoneUrl() {
+  const ip = $("#phoneIpSelect").value || phoneState.ips[0] || location.hostname;
+  const port = state.info?.port || location.port || 80;
+  let url = `http://${ip}:${port}/`;
+
+  const folder = $("#phoneFolderInput").value.trim();
+  if ($("#phonePinToggle").checked) {
+    const pin = phoneState.pin;
+    const parts = [];
+    if (pin) parts.push(`pin=${encodeURIComponent(pin)}`);
+    if (folder) parts.push(`path=${encodeURIComponent(folder)}`);
+    if (parts.length) url += "#" + parts.join("&");
+  }
+  return url;
+}
+
+function refreshPhoneQr() {
+  const url = buildPhoneUrl();
+  $("#phoneUrlText").textContent = url;
+  $("#phoneQr").innerHTML =
+    `<img src="/api/qr?text=${encodeURIComponent(url)}" alt="QR code" width="232" height="232">`;
+}
+
+async function copyPhoneUrl() {
+  const url = $("#phoneUrlText").textContent;
+  try {
+    await navigator.clipboard.writeText(url);
+    toast("URL copied to clipboard.");
+  } catch {
+    // Fallback for non-secure contexts (http:// on LAN IPs).
+    const ta = document.createElement("textarea");
+    ta.value = url;
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand("copy"); toast("URL copied to clipboard."); }
+    catch { toast("Copy failed — select the URL manually.", true); }
+    ta.remove();
+  }
+}
+
 /* ================= Mobile fallback ================= */
 
 function initMobile() {
@@ -1077,13 +1154,45 @@ function initMobile() {
   $("#mobileView").hidden = false;
   $("#mobileHost").textContent = state.info?.machineName || location.hostname;
 
+  // ---- QR-link hash: #pin=<PIN>&path=<encodedFolder> ----
+  // The PIN lives in the fragment so it never reaches server query strings.
+  // Save it to localStorage, then scrub the hash from the address bar.
+  let hashPin = "", hashPath = "";
+  if (location.hash.length > 1) {
+    const params = new URLSearchParams(location.hash.slice(1));
+    hashPin = params.get("pin") || "";
+    hashPath = params.get("path") || "";
+    if (hashPin || hashPath) {
+      try { history.replaceState(null, "", location.pathname + location.search); } catch { }
+    }
+  }
+  if (hashPin) {
+    try { localStorage.setItem("bz_mobile_pin", hashPin); } catch { }
+  }
+
+  // Quick folder pills (upload target + browse shortcut).
+  $$("#mobileQuickPills .pill-chip").forEach(chip => {
+    chip.addEventListener("click", () => {
+      const target = joinPath(userProfile(), chip.dataset.folder);
+      if (state.mobile.unlocked) mobileNavigate(target);
+      else { state.mobile.pendingPath = target; }
+    });
+  });
+
   if (state.info?.requiresPin) {
-    $("#mobilePinBox").hidden = false;
-    $("#mobilePinBtn").addEventListener("click", mobileUnlock);
-    $("#mobilePinInput").addEventListener("keydown", e => { if (e.key === "Enter") mobileUnlock(); });
+    const savedPin = hashPin || (() => { try { return localStorage.getItem("bz_mobile_pin") || ""; } catch { return ""; } })();
+    if (savedPin) {
+      // Auto-unlock with the PIN from the QR link (or a previous visit).
+      state.pin = savedPin;
+      mobileAutoUnlock(hashPath);
+    } else {
+      $("#mobilePinBox").hidden = false;
+      $("#mobilePinBtn").addEventListener("click", mobileUnlock);
+      $("#mobilePinInput").addEventListener("keydown", e => { if (e.key === "Enter") mobileUnlock(); });
+    }
   } else {
     state.mobile.unlocked = true;
-    mobileNavigate("");
+    mobileNavigate(hashPath || "");
   }
 
   // Upload zone
@@ -1103,12 +1212,33 @@ function initMobile() {
   });
 }
 
+async function mobileAutoUnlock(path) {
+  try {
+    await mobileLoadList(path || "");
+    state.mobile.unlocked = true;
+    $("#mobilePinBox").hidden = true;
+    if (path) toast(`Unlocked — folder set to ${path}`);
+  } catch (err) {
+    if (err.code === "pin_required") {
+      // Stale/incorrect saved PIN — fall back to manual entry.
+      try { localStorage.removeItem("bz_mobile_pin"); } catch { }
+      state.pin = "";
+      $("#mobilePinBox").hidden = false;
+      $("#mobilePinBtn").addEventListener("click", mobileUnlock);
+      $("#mobilePinInput").addEventListener("keydown", e => { if (e.key === "Enter") mobileUnlock(); });
+    } else {
+      toast(err.message, true);
+    }
+  }
+}
+
 async function mobileUnlock() {
   const pin = $("#mobilePinInput").value;
   state.pin = pin;
   try {
-    await mobileLoadList(state.mobile.path);
+    await mobileLoadList(state.mobile.pendingPath || state.mobile.path);
     state.mobile.unlocked = true;
+    try { localStorage.setItem("bz_mobile_pin", pin); } catch { }
     $("#mobilePinBox").hidden = true;
   } catch (err) {
     toast(err.code === "pin_required" ? "Incorrect PIN." : err.message, true);
@@ -1180,28 +1310,82 @@ function renderMobile() {
   }
 }
 
+function mobileUploadOne(file, dest, barFill, barLabel) {
+  // XHR (not fetch) so we get live upload.onprogress events.
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    const url = `/api/fs/upload?path=${encodeURIComponent(dest)}&mtime=${file.lastModified}`;
+    xhr.open("PUT", url);
+    if (state.pin) xhr.setRequestHeader("X-BartZilla-Pin", state.pin);
+    xhr.upload.onprogress = (e) => {
+      if (!e.lengthComputable) return;
+      const pct = Math.round((e.loaded / e.total) * 100);
+      barFill.style.width = pct + "%";
+      barLabel.textContent = pct >= 100 ? "Finishing…" : `${pct}%`;
+    };
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        barFill.style.width = "100%";
+        barLabel.textContent = "✓";
+        resolve();
+      } else if (xhr.status === 401) {
+        const err = new Error("PIN required");
+        err.code = "pin_required";
+        reject(err);
+      } else {
+        reject(new Error(`HTTP ${xhr.status}`));
+      }
+    };
+    xhr.onerror = () => reject(new Error("Network error"));
+    xhr.send(file);
+  });
+}
+
 async function mobileUpload(files) {
-  const progressEl = $("#mobileUploadProgress");
-  progressEl.hidden = false;
+  const listEl = $("#mobileUploadList");
+  const bannerEl = $("#mobileUploadBanner");
+  bannerEl.hidden = true;
+  listEl.hidden = false;
+  listEl.innerHTML = "";
+
+  const targetFolder = state.mobile.path || "";
   let done = 0;
+  let failed = 0;
+
   for (const file of files) {
-    progressEl.textContent = `Uploading ${file.name}… (${done + 1}/${files.length})`;
-    const dest = joinPath(state.mobile.path, file.name);
-    const mtime = file.lastModified;
+    const row = document.createElement("div");
+    row.className = "mobile-upload-row";
+    row.innerHTML = `
+      <div class="mobile-upload-row-name">${escapeHtml(file.name)}</div>
+      <div class="mobile-progress"><div class="mobile-progress-fill"></div></div>
+      <div class="mobile-upload-row-label">0%</div>`;
+    listEl.appendChild(row);
+    const barFill = $(".mobile-progress-fill", row);
+    const barLabel = $(".mobile-upload-row-label", row);
+
     try {
-      const res = await apiFetch(
-        `/api/fs/upload?path=${encodeURIComponent(dest)}&mtime=${mtime}`,
-        { method: "PUT", body: file },
-        true
-      );
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      await mobileUploadOne(file, joinPath(targetFolder, file.name), barFill, barLabel);
       done++;
+      row.classList.add("ok");
     } catch (err) {
-      toast(`Upload failed for ${file.name}: ${err.message}`, true);
+      failed++;
+      row.classList.add("err");
+      barLabel.textContent = err.code === "pin_required" ? "PIN required" : "Failed";
+      if (err.code === "pin_required") {
+        $("#mobilePinBox").hidden = false;
+        toast("PIN required — enter it above, then upload again.", true);
+        break;
+      }
     }
   }
-  progressEl.textContent = `✅ Uploaded ${done}/${files.length} files.`;
-  setTimeout(() => { progressEl.hidden = true; }, 2500);
+
+  if (done > 0) {
+    bannerEl.textContent = `✅ Uploaded ${done} file${done === 1 ? "" : "s"} to ${targetFolder || "this PC"}`;
+    bannerEl.hidden = false;
+    setTimeout(() => { bannerEl.hidden = true; }, 6000);
+  }
+  if (failed > 0 && done === 0) toast(`${failed} upload${failed === 1 ? "" : "s"} failed.`, true);
+
   mobileLoadList(state.mobile.path).catch(() => { });
 }
 
@@ -1291,6 +1475,19 @@ function wireEvents() {
   // Settings
   $("#settingsBtn").addEventListener("click", openSettings);
   $("#saveSettingsBtn").addEventListener("click", saveSettings);
+
+  // Phone QR modal
+  $("#phoneBtn").addEventListener("click", openPhoneModal);
+  $("#phoneIpSelect").addEventListener("change", (e) => { phoneState.selectedIp = e.target.value; refreshPhoneQr(); });
+  $("#phoneFolderInput").addEventListener("input", refreshPhoneQr);
+  $("#phonePinToggle").addEventListener("change", refreshPhoneQr);
+  $("#phoneCopyBtn").addEventListener("click", copyPhoneUrl);
+  $$("#phoneModal .pill-chip").forEach(chip => {
+    chip.addEventListener("click", () => {
+      $("#phoneFolderInput").value = joinPath(userProfile(), chip.dataset.folder);
+      refreshPhoneQr();
+    });
+  });
   $$(".modal-close, [data-close]").forEach(btn => {
     btn.addEventListener("click", () => closeModal(btn.dataset.close));
   });
@@ -1324,7 +1521,7 @@ function wireEvents() {
   });
 
   // Close modals on overlay click
-  for (const id of ["settingsModal", "promptModal", "confirmModal"]) {
+  for (const id of ["settingsModal", "promptModal", "confirmModal", "phoneModal"]) {
     $("#" + id).addEventListener("click", (e) => {
       if (e.target.id === id) closeModal(id);
     });
