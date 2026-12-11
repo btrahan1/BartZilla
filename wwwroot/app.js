@@ -1,4 +1,5 @@
 /* ============ BartZilla frontend ============ */
+(() => {
 "use strict";
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -1626,3 +1627,4 @@ async function init() {
 }
 
 document.addEventListener("DOMContentLoaded", init);
+})();

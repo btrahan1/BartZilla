@@ -27,6 +27,8 @@ internal static class Program
             options.Limits.RequestHeadersTimeout = TimeSpan.FromMinutes(5);
         });
 
+        builder.Services.AddCors(options => options.AddDefaultPolicy(policy =>
+            policy.AllowAnyOrigin().AllowAnyMethod().AllowAnyHeader()));
         builder.Services.AddSingleton<TransferManager>();
         builder.Services.AddSingleton<PeerDiscoveryService>();
 
@@ -44,11 +46,13 @@ internal static class Program
             });
         }
 
+        app.UseCors();
+
         // PIN gate for remote filesystem endpoints.
         app.Use(async (ctx, next) =>
         {
             var path = ctx.Request.Path;
-            if (path.StartsWithSegments("/api/fs"))
+            if (!HttpMethods.IsOptions(ctx.Request.Method) && path.StartsWithSegments("/api/fs"))
             {
                 var pin = SettingsService.Current.Pin;
                 if (!string.IsNullOrEmpty(pin))
